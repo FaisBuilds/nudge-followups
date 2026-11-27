@@ -1,9 +1,19 @@
 /**
- * NUDGE - auto follow-ups for Gmail + Google Sheets
+ * NUDGE v2 - auto follow-ups for Gmail + Google Sheets
  *
- * WHAT IT NEEDS: a date column, an email column, and (optionally) a follow-up column.
- * Columns are found by name, so order doesn't matter and other columns are ignored.
- * If there is no follow-up column, one called NEXT_FOLLOW is created for you.
+ * NO COLUMN NAMES NEEDED. The script reads your data and works out the columns itself:
+ *   EMAIL       = the column where cells are email addresses
+ *   DATE        = the column of dates you sent the first email
+ *   NEXT_FOLLOW = the column of follow-up dates / DONE / REPLIED / BOUNCED
+ *                 (created for you if it doesn't exist)
+ * Everything else (Business, Subject, Body, anything) is ignored.
+ *
+ * NEW SHEET, ONLY COLUMN NAMES? With fewer than 3 lead rows there is no data to learn from, so it reads
+ * the header names by meaning (word stems, glued words, typos), e.g. "Contact" = email, "Date" = sent date,
+ * "Follow-up" / "Next_follow" = follow-up. As soon as real rows exist it switches to reading the data.
+ *
+ * SAFETY: if two columns look equally plausible, it refuses to send and tells you why
+ * (you also get one email a day about it). Use Follow-ups > Detect columns to see what it found.
  *
  * ONE-TIME SETUP: Services (+) > Gmail API > Add, then run `setup` once.
  * Start with MODE = 'DRAFT' to test. Switch to 'SEND' when you're happy.
@@ -15,80 +25,142 @@
  *       - a delivery-failure notice in it       -> writes BOUNCED, no follow-up
  *       - nobody else                           -> replies inside the thread, writes DONE
  *  3. Passed dates are ignored. One send at a time, random 3-5 min wait between sends.
+ *  4. Message = greeting (uses their first name when Gmail knows it) + a line from a shuffled
+ *     pool, so the same line never repeats until the whole pool has been used.
  */
 
 // ================== CONFIG ==================
-const SHEET_NAME     = 'Sheet1';         // tab name. If not found, the first tab is used
-const TIMEZONE       = 'Asia/Karachi';   // CHANGE THIS to your timezone, e.g. 'America/New_York'
+const SHEET_NAME     = 'FreeL';          // tab name. If not found, the first tab is used
+const TIMEZONE       = 'Asia/Karachi';   // your timezone, e.g. 'America/New_York'
 const FOLLOW_UP_DAYS = 4;                // gap after DATE for auto-filled dates
-const MODE           = 'DRAFT';          // 'DRAFT' = only creates Gmail drafts (testing), 'SEND' = sends for real
+const MODE           = 'SEND';           // 'DRAFT' = only creates Gmail drafts (testing), 'SEND' = sends for real
 const DATE_ORDER     = 'DMY';            // for ambiguous dates like 12/10/2026: 'DMY' = 12 Oct, 'MDY' = Dec 10
 const GAP_MINUTES    = [3, 5];           // random wait between sends
 const SCAN_HOURS     = 3;                // how often to check upcoming leads for replies (so REPLIED shows early)
+const SAMPLE_ROWS    = 400;              // how many rows the detector studies
+const PERSONALIZE    = true;             // greet by first name when the Gmail "To" has a real person's name
+const SIGN_OFF       = '';               // optional, e.g. 'Thanks,\nAli'. Empty = no sign-off
 
-// ============ COLUMN DETECTION ============
-// Optional: force a column by its letter if auto-detect ever fails, e.g. { DATE: 'A', EMAIL: 'C', NEXT_FOLLOW: 'F' }
+// Only if detection ever refuses and you want to force it. Needs EMAIL and DATE both set. e.g. { DATE: 'A', EMAIL: 'C', NEXT_FOLLOW: 'F' }
 const COLUMNS = { DATE: '', EMAIL: '', NEXT_FOLLOW: '' };
 
-const ALIASES = {
-  DATE:        ['date', 'datesent', 'sentdate', 'senton', 'dateemailed', 'emaildate', 'contacted', 'contactdate'],
-  EMAIL:       ['email', 'emailaddress', 'websiteemail', 'emailwebsite', 'contactemail', 'mail'],
-  NEXT_FOLLOW: ['nextfollow', 'nextfollowup', 'followup', 'followupdate', 'nextfollowupdate', 'followupon']
-};
-
+// Greetings are added automatically, so these lines have none.
 const FOLLOWUPS = [
-"Hey, just checking in on this. Any thoughts?",
-"Hey! Wanted to follow up in case my last message got buried.",
-"Hey, hope your week’s going well! Just wanted to see if you had a chance to think about this.",
-"Hey, no rush at all. Just wanted to bring this back to your attention.",
-"Hey, curious if this is still something you’re looking into.",
+"Just checking in on this. Any thoughts?",
+"Wanted to follow up in case my last message got buried.",
+"Hope your week's going well! Just wanted to see if you had a chance to think about this.",
+"No rush at all, just wanted to bring this back to your attention.",
+"Curious if this is still something you're looking into.",
 "Just wanted to check if this is still on your radar.",
-"Hey! Would love to hear what you think whenever you get a chance.",
-"Hey, I know things get busy. Just bumping this up in your inbox.",
-"Hey, circling back on this. Let me know what you think!",
-"Hi! Just floating this back to the top of your inbox.",
-"Hey, wanted to make sure this didn’t slip through the cracks.",
-"Hope you’re having a good week! Any thoughts on my last message?",
-"Hey, just a quick nudge on this. Would love your take.",
-"Hi, following up on my previous email. Does this sound relevant to you?",
-"Hey! No pressure, just wanted to see if you had a chance to look at this.",
-"Hey, just resurfacing this in case it got lost in the shuffle.",
-"Hi, checking back in. Even a quick reply would be super helpful!",
-"Hey, wanted to circle back before this gets too buried. Thoughts?",
-"Hey, hope all is well! Just checking if you got a chance to see my note.",
-"Hi! Last quick nudge from me. Would love to hear your thoughts either way.",
-"Hey, just popping back into your inbox. Any thoughts on this?",
-"Hi! Wanted to see if you had a moment to think about my last note.",
-"Hey, totally understand if you’re swamped. Just wanted to keep this on your radar.",
-"Hey there, checking in to see if this is something worth exploring.",
-"Hi, just a friendly nudge on my previous message.",
-"Hey! Hoping you had a chance to read my last email.",
-"Hey, just wanted to loop back on this. Would love to know your thoughts.",
-"Hi, no worries if it’s not a fit. Just wanted to hear back either way.",
-"Hey, bringing this back up in case it slipped past you.",
-"Hi! Quick check-in on my last message. Let me know what you think.",
-"Hey, hope your day’s going great! Any update on your end?",
-"Hey, just making sure my last email didn’t end up in the spam folder.",
-"Hi, I’d really appreciate a quick reply whenever you have a minute.",
-"Hey! Just following up on this. Open to hearing any feedback.",
-"Hey, I know your inbox is probably packed. Just giving this a gentle nudge.",
-"Hi there, wanted to check whether you’ve had time to look this over.",
-"Hey, still curious to hear your thoughts on this when you get a chance.",
-"Hi! Circling back once more. A short reply would mean a lot.",
-"Hey, just a quick reminder about my previous email.",
-"Hope all’s well! Wanted to check in and see if you’d seen my note.",
-"Hey, no pressure at all. Just wanted to keep the conversation going.",
-"Hi, following up to see if this caught your interest.",
-"Hey! Just touching base on my earlier message.",
-"Hey, sorry to bug you again. Just wanted to see if you had any thoughts.",
-"Hi, wanted to give this one more nudge before I stop bothering you!",
-"Hey, just checking if now is a better time to chat about this.",
-"Hi there! Any chance you’ve had a moment to think this over?",
-"Hey, hoping to hear from you whenever it’s convenient.",
-"Hey! Just a quick ping in case my last message got lost.",
-"Hi, one last check-in from me. Would love to hear your thoughts either way."
+"Would love to hear what you think whenever you get a chance.",
+"I know things get busy, so I'm just bumping this up in your inbox.",
+"Circling back on this. Let me know what you think!",
+"Just floating this back to the top of your inbox.",
+"Wanted to make sure this didn't slip through the cracks.",
+"Hope you're having a good week! Any thoughts on my last message?",
+"Just a quick nudge on this. Would love your take.",
+"Following up on my previous email. Does this sound relevant to you?",
+"No pressure, just wanted to see if you had a chance to look at this.",
+"Just resurfacing this in case it got lost in the shuffle.",
+"Checking back in. Even a quick reply would be super helpful!",
+"Wanted to circle back before this gets too buried. Thoughts?",
+"Hope all is well! Just checking if you got a chance to see my note.",
+"Quick nudge from me. Would love to hear your thoughts either way.",
+"Just popping back into your inbox. Any thoughts on this?",
+"Wanted to see if you had a moment to think about my last note.",
+"Totally understand if you're swamped. Just wanted to keep this on your radar.",
+"Checking in to see if this is something worth exploring.",
+"Just a friendly nudge on my previous message.",
+"Hoping you had a chance to read my last email.",
+"Just wanted to loop back on this. Would love to know your thoughts.",
+"No worries if it's not a fit. I'd just love to hear back either way.",
+"Bringing this back up in case it slipped past you.",
+"Quick check-in on my last message. Let me know what you think.",
+"Hope your day's going great! Any update on your end?",
+"Just making sure my last email didn't end up in the spam folder.",
+"I'd really appreciate a quick reply whenever you have a minute.",
+"Just following up on this. Open to hearing any feedback.",
+"I know your inbox is probably packed, so this is just a gentle nudge.",
+"Wanted to check whether you've had time to look this over.",
+"Still curious to hear your thoughts on this when you get a chance.",
+"Circling back once more. A short reply would mean a lot.",
+"Just a quick reminder about my previous email.",
+"Wanted to check in and see if you'd seen my note.",
+"No pressure at all, just wanted to keep the conversation going.",
+"Following up to see if this caught your interest.",
+"Just touching base on my earlier message.",
+"Sorry to bug you again, I just wanted to see if you had any thoughts.",
+"Giving this one more nudge before I stop bothering you!",
+"Checking if now is a better time to chat about this.",
+"Any chance you've had a moment to think this over?",
+"Hoping to hear from you whenever it's convenient.",
+"Quick ping in case my last message got lost.",
+"One last check-in from me. Would love to hear your thoughts either way.",
+"Timing is everything, so I wanted to check whether now works better for you.",
+"If I've reached the wrong person, a quick pointer to the right one would be hugely appreciated.",
+"If someone else handles this on your side, I'd be grateful if you could pass my note along.",
+"Even a quick yes, no, or maybe later would help me a lot.",
+"A one-line reply is totally fine. I just want to make sure we're on the same page.",
+"I sent a note over earlier and wanted to make sure it reached the right inbox.",
+"Just a small reminder in case this got pushed down by the rest of the week.",
+"I'd hate for this to get lost, so I'm giving it a gentle bump.",
+"Wanted to see whether this is worth a quick conversation.",
+"Happy to answer any questions if something in my last note wasn't clear.",
+"If you'd like more details, just say the word and I'll send them over.",
+"Let me know if there's anything I can clarify from my earlier message.",
+"Not trying to crowd your inbox. Just one more check on my previous note.",
+"I know how busy things get, so I'll keep this short. Did you get a chance to look?",
+"Coming back to my earlier message in case it's still of interest.",
+"Hope the week is treating you well. Would you be open to continuing this conversation?",
+"Just seeing if you had a chance to review what I sent over.",
+"It's easy for emails to pile up, so here's a friendly reminder.",
+"Quick follow-up, since I haven't heard back yet. Totally fine if the timing isn't right.",
+"Wanted to circle back and see if you had any questions.",
+"Hoping this isn't a bad time. Checking whether you saw my earlier email.",
+"Any feedback at all would be welcome, even if it's not what I hoped to hear.",
+"Keeping this short: did my earlier note land with you?",
+"Dropping back in to see if there's any interest on your side.",
+"Following up gently in case my first message was missed.",
+"Wanted to keep this alive in case it's still relevant for you.",
+"If it's a no for now, that's perfectly fine. I'd just appreciate knowing.",
+"Just a polite nudge, as I know how fast inboxes fill up.",
+"Let me know if I should check back at a better time.",
+"Wanted to see if you've had a moment to consider my earlier note.",
+"Would it help if I sent a bit more context? Happy to.",
+"Hope you're doing well! Wanted to gently bring my earlier note back to the top.",
+"Hoping to hear your thoughts when you have a spare minute.",
+"I realize I may have caught you at a busy time, so I'm trying again.",
+"Quick note to say I'm still happy to chat whenever suits you.",
+"Thought I'd check in before the week gets away from us.",
+"Any chance to look at my previous email? No pressure either way.",
+"Wanted to ask if you saw my earlier message. Happy to adjust if something's off.",
+"Reaching out once more in case my earlier email slipped through.",
+"Just a short follow-up. If there's a better person or a better time, tell me and I'll adapt.",
+"I'd love to know whether this is relevant to you, even in a line or two.",
+"Sending a friendly bump, in case this got buried under newer emails.",
+"Following up on my last note. Looking forward to hearing from you.",
+"If you've already decided, I'd really value a quick heads-up.",
+"This is just a light touch to see if you're interested.",
+"Thought this might have gotten lost, so I'm checking in.",
+"Still keen to hear what you think, whenever works for you.",
+"No need for a long reply, a quick thought is plenty.",
+"Just making sure my earlier message found you.",
+"Wanted to see if this resonated at all. Happy to take any feedback.",
+"Hoping you're having a smooth week. Any thoughts on my earlier note?",
+"Wanted to check in once more, then I'll leave you to it.",
+"Gentle reminder about my previous message. Thanks for your time!",
+"I'll keep this brief: any interest on your end?",
+"A quick follow-up from me, as I haven't heard back yet.",
+"Just wanted to make sure this didn't get overlooked in a busy week.",
+"If this isn't for you, no hard feelings. A quick note either way would be great.",
+"Thanks for taking a look, and sorry for the extra email. Would love to hear back.",
+"I know your time is valuable, so just a quick check on my earlier email.",
+"Hope things are going well. I wanted to follow up on what I sent earlier."
 ];
 // ============================================
+
+const GREET_NAMED = n => ['Hi ' + n + ',', 'Hey ' + n + ',', 'Hello ' + n + ','];
+const GREET_PLAIN = ['Hey,', 'Hi there,', 'Hi,', 'Hello,'];
 
 function tick() {
   if (!shouldRun_()) return;                   // cheap exit when idle (saves daily runtime quota)
@@ -109,19 +181,25 @@ function shouldRun_() {
   return Number(p.dueLeft || 0) > 0 && now >= Number(p.nextSendAt || 0);
 }
 
+function getSheet_() {
+  const ss = SpreadsheetApp.getActive();
+  return ss.getSheetByName(SHEET_NAME) || ss.getSheets()[0];
+}
+
 function run_() {
   const t0 = Date.now();
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty('lastRun', String(Date.now()));                   // set first, so a detection error doesn't re-run every minute
   const ss = SpreadsheetApp.getActive();
   if (ss.getSpreadsheetTimeZone() !== TIMEZONE) ss.setSpreadsheetTimeZone(TIMEZONE);
-  const sh = ss.getSheetByName(SHEET_NAME) || ss.getSheets()[0];
+  const sh = getSheet_();
+  if (sh.getLastRow() === 0) return [];                               // completely empty sheet: nothing to do, no error email
   const { data, hRow, cDate, cEmail, cNext } = prepare_(sh);
   const log = [];
   if (data.length <= hRow + 1) return log;
 
-  const props = PropertiesService.getScriptProperties();
   const state = JSON.parse(props.getProperty('state') || '{}');   // email -> 'filled' | 'sent' | 'drafted'
   const today = Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd');
-  props.setProperty('lastRun', String(Date.now()));
   const scanNow = Date.now() - Number(props.getProperty('lastScan') || 0) > SCAN_HOURS * 3600000;
   if (scanNow) props.setProperty('lastScan', String(Date.now()));
   let canSend = Date.now() >= Number(props.getProperty('nextSendAt') || 0);
@@ -132,14 +210,14 @@ function run_() {
     if (Date.now() - t0 > 270000) { completed = false; break; }       // stay under Google's 6-min limit
     try {
       const row = data[i];
-      const email = extractEmail_(row[cEmail]);
+      const email = extractEmail_(cell_(row, cEmail));
       if (!email) continue;                                           // "Filled Form", links, etc.
-      const rawNext = String(row[cNext]).trim();
+      const rawNext = String(cell_(row, cNext)).trim();
       if (/^(DONE|REPLIED|BOUNCED)$/i.test(rawNext)) continue;
 
       // 1) auto-fill the follow-up date for NEW rows only
-      let next = dateKey_(row[cNext], TIMEZONE);
-      const sentOn = dateKey_(row[cDate], TIMEZONE);
+      let next = dateKey_(cell_(row, cNext), TIMEZONE);
+      const sentOn = cDate > -1 ? dateKey_(cell_(row, cDate), TIMEZONE) : null;
       if (!next && rawNext === '' && !state[email] && sentOn && sentOn >= addDays_(today, -1)) {
         next = addDays_(sentOn, FOLLOW_UP_DAYS);
         sh.getRange(rowNum, cNext + 1).setValue(Utilities.parseDate(next, TIMEZONE, 'yyyy-MM-dd'));
@@ -185,7 +263,7 @@ function run_() {
       }
 
       // 3) send the follow-up as a reply in the thread
-      const res = followUp_(thread, email, FOLLOWUPS[Math.floor(Math.random() * FOLLOWUPS.length)]);
+      const res = followUp_(thread, email, buildMessage_(thread, email));
       if (res === 'sent') {
         state[email] = 'sent';
         props.setProperty('state', JSON.stringify(state));            // save immediately: no double sends
@@ -208,44 +286,316 @@ function run_() {
   return log;
 }
 
-// ---------- column detection ----------
-const norm_ = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
-const letterToIdx_ = L => String(L).toUpperCase().split('').reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
+// =====================================================================
+//  COLUMN INTELLIGENCE: works out what each column is from its CONTENT
+// =====================================================================
+const STRICT_EMAIL = /^(?:[^<>@]*<)?\s*(?:mailto:)?[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\s*>?$/i;
+const STATUS_RE    = /^(DONE|REPLIED|BOUNCED)$/i;
+// Header words are used ONLY as a tiebreaker: to pick among columns the data can't separate,
+// and to recognise a follow-up column that is still completely empty.
+const FOLLOW_HINT  = /follow|next|remind|nudge|recheck|due/i;
+const NOT_FOLLOW   = /message|text|body|subject|template|draft/i;
 
-function findCol_(heads, key) {
-  const exact = heads.map(norm_).findIndex(h => ALIASES[key].indexOf(h) > -1);
-  if (exact > -1) return exact;
-  const loose = {                                   // fallback: header looks like the right kind of column
-    DATE:        h => /\bdate\b/.test(h) && !/follow|next/.test(h),
-    EMAIL:       h => /e-?mail/.test(h) && !/subject|message|body|sent|status|date|follow|problem|draft/.test(h),
-    NEXT_FOLLOW: h => /follow/.test(h) && !/message|text|body/.test(h)
-  };
-  return heads.map(h => h.toLowerCase()).findIndex(loose[key]);
+const cell_ = (row, c) => (c < 0 || row[c] === undefined || row[c] === null) ? '' : row[c];
+
+function isDateCell_(v) {
+  if (v instanceof Date) return !isNaN(v) && v.getFullYear() >= 2000;
+  if (typeof v === 'number') return v >= 36526 && v <= 73050;          // sheet serial for years 2000-2099
+  const s = String(v == null ? '' : v).trim();
+  if (!s || s.length > 32) return false;                                // long text (Body, Subject) is never a date
+  const k = dateKey_(s, TIMEZONE);
+  if (!k) return false;
+  const y = +k.slice(0, 4);
+  return y >= 2000 && y <= 2100;
 }
 
-// Finds the header row (first 10 rows) and the three columns. Adds a NEXT_FOLLOW column if it's missing.
-function prepare_(sh) {
-  let data = sh.getDataRange().getValues();
+// First row (of the first 10) that has 2+ text cells and no dates or emails = the header row
+function findHeaderRow_(data) {
   for (let r = 0; r < Math.min(data.length, 10); r++) {
-    const heads = data[r].map(h => String(h).trim());
-    const pick = k => COLUMNS[k] ? letterToIdx_(COLUMNS[k]) : findCol_(heads, k);
-    const cDate = pick('DATE'), cEmail = pick('EMAIL');
-    let cNext = pick('NEXT_FOLLOW');
-    if (cDate > -1 && cEmail > -1) {
-      if (cNext === -1) {                           // no follow-up column: create one at the end
-        cNext = heads.length;
-        sh.getRange(r + 1, cNext + 1).setValue('NEXT_FOLLOW');
-        data = sh.getDataRange().getValues();
-      }
-      return { data: data, hRow: r, cDate: cDate, cEmail: cEmail, cNext: cNext };
+    const filled = data[r].filter(v => String(v == null ? '' : v).trim() !== '');
+    if (filled.length < 2) continue;                                    // a title row like "Outreach 2026"
+    const dataish = data[r].some(v => isDateCell_(v) || STRICT_EMAIL.test(String(v == null ? '' : v).trim()));
+    if (!dataish) return r;
+  }
+  return -1;
+}
+
+function profile_(rows, c, head) {
+  const p = { c: c, head: head || '', n: 0, email: 0, loose: 0, date: 0, status: 0, len: 0 };
+  rows.forEach(r => {
+    const v = cell_(r, c);
+    const s = String(v).trim();
+    if (!s) return;
+    p.n++; p.len += s.length;
+    if (STRICT_EMAIL.test(s)) p.email++;
+    else if (extractEmail_(s)) p.loose++;                               // email buried in text
+    if (STATUS_RE.test(s)) p.status++;
+    else if (isDateCell_(v)) p.date++;
+  });
+  p.avgLen     = p.n ? p.len / p.n : 0;
+  p.emailScore = p.n ? (p.email + 0.15 * p.loose) / p.n : 0;
+  p.dateRatio  = p.n ? p.date / p.n : 0;
+  p.dateLike   = p.n ? (p.date + p.status) / p.n : 0;                   // dates + DONE/REPLIED/BOUNCED
+  return p;
+}
+
+const pct_ = x => Math.round(x * 100) + '%';
+const colName_ = p => idxToLetter_(p.c) + (p.head ? ' "' + p.head + '"' : '');
+
+function orderTest_(rows, a, b) {                                       // in how many rows is column a earlier than b?
+  let ab = 0, ba = 0;
+  rows.forEach(r => {
+    const x = dateKey_(cell_(r, a), TIMEZONE), y = dateKey_(cell_(r, b), TIMEZONE);
+    if (x && y) { if (x < y) ab++; else if (y < x) ba++; }
+  });
+  return { ab: ab, ba: ba };
+}
+
+function autoLayout_(prof, rows) {
+  const L = { email: null, date: null, next: null, problems: [], why: {} };
+
+  // ---- EMAIL: the column where cells are (mostly) just an email address
+  const ec = prof.filter(p => p.email >= 1 && p.emailScore >= 0.15 && p.avgLen <= 100 && p.dateLike < 0.5)
+                 .sort((a, b) => b.emailScore - a.emailScore);
+  if (!ec.length) {
+    L.problems.push('No column looks like an email column (I need a column where cells are email addresses).');
+    return L;
+  }
+  let best = ec[0];
+  const close = ec.filter(p => p.emailScore >= best.emailScore - 0.15);
+  if (close.length > 1) {
+    const m = close.filter(p => /mail/i.test(p.head));
+    if (m.length === 1) best = m[0];
+    else L.problems.push('Several columns look like email columns: ' + close.map(colName_).join(', ') + '.');
+  }
+  if (L.problems.length) return L;
+  L.email = best;
+  L.why.email = pct_(best.email / best.n) + ' of its cells are email addresses';
+
+  const rest = prof.filter(p => p.c !== best.c);
+
+  // ---- NEXT_FOLLOW: (1) holds DONE/REPLIED/BOUNCED, (2) header hint on a date-like or empty column
+  const withStatus = rest.filter(p => p.status > 0);
+  if (withStatus.length === 1) {
+    L.next = withStatus[0];
+    L.why.next = 'it already contains DONE / REPLIED / BOUNCED';
+  } else if (withStatus.length > 1) {
+    L.problems.push('Several columns contain DONE/REPLIED/BOUNCED: ' + withStatus.map(colName_).join(', ') + '.');
+    return L;
+  } else {
+    const hinted = rest.filter(p => FOLLOW_HINT.test(p.head) && !NOT_FOLLOW.test(p.head) && (p.n === 0 || p.dateLike >= 0.5));
+    if (hinted.length === 1) {
+      L.next = hinted[0];
+      L.why.next = hinted[0].n ? 'its header says follow-up and its cells are dates' : 'its header says follow-up and it is empty so far';
+    } else if (hinted.length > 1) {
+      L.problems.push('Several columns look like follow-up columns: ' + hinted.map(colName_).join(', ') + '.');
+      return L;
     }
   }
-  const seen = data[0] ? data[0].map(h => String(h).trim()).filter(Boolean).join(', ') : '(empty sheet)';
-  throw new Error('Could not find a date column and an email column in the first 10 rows. Headers seen in row 1: ' + seen +
-                  '. Fix: rename them, or set COLUMNS at the top of the script (e.g. EMAIL: "C").');
+
+  // ---- DATE: the column of sent dates
+  let dateCols = rest.filter(p => p !== L.next && p.n > 0 && p.dateRatio >= 0.5);
+
+  if (!L.next && dateCols.length === 2) {                               // two date columns, no hints: the later one is the follow-up
+    const a = dateCols[0], b = dateCols[1], t = orderTest_(rows, a.c, b.c), tot = t.ab + t.ba;
+    if (tot >= 2 && t.ab / tot >= 0.75)      { L.date = a; L.next = b; }
+    else if (tot >= 2 && t.ba / tot >= 0.75) { L.date = b; L.next = a; }
+    else {
+      L.problems.push('Two columns hold dates (' + colName_(a) + ' and ' + colName_(b) + ') and I can\'t tell which is "sent on" and which is "follow up on".');
+      return L;
+    }
+    L.why.date = 'its dates come first in ' + pct_(Math.max(t.ab, t.ba) / tot) + ' of rows';
+    L.why.next = 'its dates come after the other date column';
+  } else if (dateCols.length > 2 || (L.next && dateCols.length > 1)) {
+    L.problems.push('Too many columns hold dates: ' + dateCols.map(colName_).join(', ') + '. I can\'t tell which one is the sent date.');
+    return L;
+  } else if (dateCols.length === 1) {
+    L.date = dateCols[0];
+    L.why.date = pct_(L.date.dateRatio) + ' of its cells are dates';
+  }
+
+  if (!L.date && (!L.next || L.next.n === 0)) {
+    L.problems.push('I found no dates anywhere, so there is nothing to base a follow-up on.');
+  }
+  return L;
 }
 
-// ---------- Gmail ----------
+function manualLayout_(prof) {
+  const L = { email: prof[letterToIdx_(COLUMNS.EMAIL)], date: prof[letterToIdx_(COLUMNS.DATE)],
+              next: COLUMNS.NEXT_FOLLOW ? prof[letterToIdx_(COLUMNS.NEXT_FOLLOW)] : null, problems: [], why: {} };
+  if (!L.email || !L.date || (COLUMNS.NEXT_FOLLOW && !L.next)) L.problems.push('COLUMNS points at a column that does not exist.');
+  L.why.email = L.why.date = L.why.next = 'set manually in COLUMNS';
+  return L;
+}
+
+// ---------- HEADER MEANING (used only when there are fewer than 3 lead rows) ----------
+// Not an exact-match alias list: each header is scored per role by word stems, glued words
+// ("nextfollowup"), camelCase, and typos (one letter off, or swapped letters). Negative words
+// stop look-alikes ("Follow-up message" is not the follow-up date, "Contact name" is not the email).
+const HEAD_WORDS = {
+  NEXT_FOLLOW: { yes: { follow: 3, next: 2, remind: 3, nudge: 3, recheck: 3, chase: 2, revisit: 2, again: 1, due: 1, ping: 1 },
+                 no:  ['message', 'text', 'body', 'subject', 'template', 'draft'] },
+  DATE:        { yes: { date: 3, sent: 2, when: 2, contacted: 2, emailed: 2, reached: 2, outreach: 1, day: 1, time: 1 },
+                 no:  ['follow', 'next', 'remind', 'due', 'reply', 'replied', 'bounce', 'status'] },
+  EMAIL:       { yes: { mail: 3, recipient: 2, contact: 1, reach: 1, inbox: 1 },
+                 no:  ['subject', 'body', 'message', 'date', 'follow', 'next', 'phone', 'name', 'status', 'business', 'company', 'url', 'link', 'note', 'problem'] }
+};
+
+function osa_(a, b) {                           // edit distance where a swapped pair of letters counts as one mistake
+  const d = [];
+  for (let i = 0; i <= a.length; i++) { d[i] = [i]; }
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+    const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+    if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+  }
+  return d[a.length][b.length];
+}
+
+function headScore_(head, spec) {
+  const tokens = String(head || '').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (!tokens.length) return 0;
+  const hit = w => tokens.some(t => t === w || (w.length >= 4 && t.indexOf(w) > -1) ||
+                                   (w.length >= 5 && t.length >= 5 && osa_(t, w) <= 1));
+  let s = 0;
+  Object.keys(spec.yes).forEach(w => { if (hit(w)) s += spec.yes[w]; });
+  spec.no.forEach(w => { if (hit(w)) s -= 2; });
+  return s;
+}
+
+function headerLayout_(prof) {
+  const L = { email: null, date: null, next: null, problems: [], why: {} };
+  const taken = {};
+  const pick = key => {                          // best column for a role, among columns not already used
+    const sc = prof.filter(p => !taken[p.c]).map(p => ({ p: p, s: headScore_(p.head, HEAD_WORDS[key]) }))
+                   .filter(x => x.s > 0).sort((a, b) => b.s - a.s);
+    if (!sc.length) return null;
+    if (sc.length > 1 && sc[1].s === sc[0].s) return { tie: sc.filter(x => x.s === sc[0].s).map(x => colName_(x.p)) };
+    taken[sc[0].p.c] = true;
+    return sc[0].p;
+  };
+  const f = pick('NEXT_FOLLOW'), d = pick('DATE'), e = pick('EMAIL');       // follow-up first, so "Follow-up date" isn't stolen as DATE
+  if (f && f.tie) L.problems.push('Several headers look like a follow-up column: ' + f.tie.join(', ') + '.');
+  else if (f) { L.next = f; L.why.next = 'the header name means follow-up'; }
+  if (!d) L.problems.push('No header looks like a date column.');
+  else if (d.tie) L.problems.push('Several headers look like a date column: ' + d.tie.join(', ') + '.');
+  else { L.date = d; L.why.date = 'the header name means a date'; }
+  if (!e) L.problems.push('No header looks like an email/contact column.');
+  else if (e.tie) L.problems.push('Several headers look like an email column: ' + e.tie.join(', ') + '.');
+  else { L.email = e; L.why.email = 'the header name means email/contact'; }
+  return L;
+}
+
+// Finds the header row and the three columns. Throws (and so sends nothing) if it can't be sure.
+function prepare_(sh) {
+  let data = sh.getDataRange().getValues();
+  const hRow = findHeaderRow_(data);
+  if (hRow < 0) throw new Error('I could not find a header row in the first 10 rows. Put your column names (Date, Contact, Follow-up...) in a row above your data.');
+  const nCols = data[0].length;
+  const heads = data[hRow].map(h => String(h == null ? '' : h).trim());
+  const rows = data.slice(hRow + 1, hRow + 1 + SAMPLE_ROWS);
+  const prof = [];
+  for (let c = 0; c < nCols; c++) prof.push(profile_(rows, c, heads[c]));
+
+  const manual = !!(COLUMNS.EMAIL && COLUMNS.DATE);
+  let L = manual ? manualLayout_(prof) : autoLayout_(prof, rows);
+  let byHeader = false;
+  const leadRows = rows.filter(r => r.some(v => String(v == null ? '' : v).trim() !== '')).length;
+  if (L.problems.length && !manual && leadRows < 3) {                   // too little data to learn from: read the header MEANINGS instead
+    const H = headerLayout_(prof);
+    if (!H.problems.length) { L = H; byHeader = true; }
+    else L.problems.push('Reading the header names did not settle it either: ' + H.problems.join(' '));
+  }
+  if (L.problems.length) {
+    throw new Error('Nothing will be sent until this is clear:\n- ' + L.problems.join('\n- ') +
+      '\n\nColumns I saw:\n' + prof.map(p => colName_(p) + ': ' + p.n + ' filled, ' + pct_(p.n ? p.email / p.n : 0) + ' emails, ' +
+      pct_(p.dateRatio) + ' dates').join('\n') +
+      '\n\nFix: make the layout clearer (e.g. fill a few follow-up dates), or force it with COLUMNS at the top of the script.');
+  }
+
+  let cNext = L.next ? L.next.c : -1, created = false;
+  if (cNext === -1) {                                                   // no follow-up column: create one at the end
+    cNext = nCols;
+    sh.getRange(hRow + 1, cNext + 1).setValue('NEXT_FOLLOW');
+    data = sh.getDataRange().getValues();
+    created = true;
+  }
+  const report = [
+    'Header row: ' + (hRow + 1),
+    'EMAIL -> ' + colName_(L.email) + '  (' + L.why.email + ')',
+    L.date ? 'DATE -> ' + colName_(L.date) + '  (' + L.why.date + ')' : 'DATE -> none found (auto-filling follow-up dates is off, existing follow-up dates still work)',
+    created ? 'NEXT_FOLLOW -> created as column ' + idxToLetter_(cNext) : 'NEXT_FOLLOW -> ' + colName_(L.next) + '  (' + L.why.next + ')',
+    byHeader ? '\nNote: there are not enough lead rows yet, so I read the header names by meaning. Once you have rows I switch to reading the data.' : ''
+  ].filter(Boolean).join('\n');
+  return { data: data, hRow: hRow, cDate: L.date ? L.date.c : -1, cEmail: L.email.c, cNext: cNext, report: report };
+}
+
+const letterToIdx_ = L => String(L).toUpperCase().split('').reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
+function idxToLetter_(i) {
+  let s = ''; i++;
+  while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); }
+  return s;
+}
+
+// =====================================================================
+//  MESSAGE BUILDING
+// =====================================================================
+function buildMessage_(thread, email) {
+  const name = firstName_(thread, email);
+  const greet = name ? randomOf_(GREET_NAMED(name)) : randomOf_(GREET_PLAIN);
+  return greet + '\n\n' + nextLine_() + (SIGN_OFF ? '\n\n' + SIGN_OFF : '');
+}
+
+function randomOf_(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+// Shuffle bag: every line is used once before any repeats, and never the same line twice in a row
+function nextLine_() {
+  const p = PropertiesService.getScriptProperties();
+  let bag = JSON.parse(p.getProperty('bag') || '[]').filter(i => i < FOLLOWUPS.length);
+  if (!bag.length) {
+    bag = FOLLOWUPS.map((_, i) => i);
+    for (let i = bag.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const t = bag[i]; bag[i] = bag[j]; bag[j] = t;
+    }
+    const last = Number(p.getProperty('lastLine') || -1);
+    if (bag.length > 1 && bag[bag.length - 1] === last) bag.unshift(bag.pop());
+  }
+  const idx = bag.pop();
+  p.setProperty('bag', JSON.stringify(bag));
+  p.setProperty('lastLine', String(idx));
+  return FOLLOWUPS[idx];
+}
+
+const GENERIC_NAME = /^(team|info|support|sales|hello|hi|contact|admin|office|hr|studio|agency|marketing|mail|enquiries|inquiries|service|services|careers|jobs|press|media|help|billing|accounts|events|booking|bookings|general|business|customer|webmaster|the|dr|mr|mrs|ms)$/i;
+const COMPANY_WORD = /\b(inc|llc|ltd|co|corp|company|group|agency|studio|studios|labs|solutions|media|team|digital|marketing|consulting|partners|holdings)\b/i;
+
+// Real first name from the Gmail "To" header ("Sarah Khan <sarah@x.com>"), or '' if it looks like a company/role
+function firstName_(thread, email) {
+  if (!PERSONALIZE) return '';
+  try {
+    const me = myEmails_();
+    const msgs = thread.getMessages();
+    const re = new RegExp('"?([^"<>,]*)"?\\s*<' + email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '>', 'i');
+    for (let j = 0; j < msgs.length; j++) {
+      if (me.indexOf(extractEmail_(msgs[j].getFrom())) === -1) continue;
+      const m = String(msgs[j].getTo() || '').match(re);
+      if (!m) continue;
+      const full = m[1].trim();
+      if (!full || full.indexOf('@') > -1 || COMPANY_WORD.test(full) || full.split(/\s+/).length > 3) return '';
+      let first = full.split(/\s+/)[0];
+      if (!/^[A-Za-z][A-Za-z'’-]{1,19}$/.test(first) || GENERIC_NAME.test(first)) return '';
+      if (first === first.toUpperCase() || first === first.toLowerCase()) first = first[0].toUpperCase() + first.slice(1).toLowerCase();
+      return first;
+    }
+  } catch (e) {}
+  return '';
+}
+
+// =====================================================================
+//  GMAIL
+// =====================================================================
 // The sent thread to this lead that is closest to the DATE you logged (so an older chat with the same address is never used)
 function findThread_(email, sentOn) {
   const threads = GmailApp.search('in:sent to:' + email, 0, 10);
@@ -312,7 +662,9 @@ function myEmails_() {
   return [Session.getEffectiveUser().getEmail()].concat(GmailApp.getAliases()).map(x => String(x).toLowerCase());
 }
 
-// ---------- helpers ----------
+// =====================================================================
+//  DATE + TEXT HELPERS
+// =====================================================================
 function extractEmail_(v) { const m = String(v || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i); return m ? m[0].toLowerCase() : null; }
 
 // DATE INTELLIGENCE: turns almost any date format into 'yyyy-MM-dd', or null if it isn't a date.
@@ -359,16 +711,18 @@ function say_(title, text) {                    // Execution log always; pop-up 
   try { SpreadsheetApp.getActive().toast(String(text).slice(0, 400), title, 30); } catch (e2) {}
 }
 
-function alertOnce_(e) {                        // emails you at most once a day if the script breaks
+function alertOnce_(e) {                        // emails you at most once a day if the script breaks or can't read the sheet
   const props = PropertiesService.getScriptProperties();
   const k = 'alert_' + Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd');
   if (props.getProperty(k)) return;
   props.setProperty(k, '1');
   props.setProperty('lastError', String(e && e.message || e));
-  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'Follow-up script error', String(e && e.stack || e));
+  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'Follow-up script needs attention', String(e && e.message || e) + '\n\n' + String(e && e.stack || ''));
 }
 
-// ---------- menu / setup ----------
+// =====================================================================
+//  MENU / SETUP
+// =====================================================================
 function setup() {                              // run ONCE: creates the every-minute trigger and starts immediately
   const p = PropertiesService.getScriptProperties();
   ['lastRun', 'dueLeft', 'nextSendAt', 'lastScan', 'lastError'].forEach(k => p.deleteProperty(k));
@@ -381,7 +735,7 @@ function setup() {                              // run ONCE: creates the every-m
     try {
       const log = runLocked_();
       msg = 'Automation is ON (runs every minute by itself).\nMode: ' + MODE + '\n\n' + (log.length ? log.join('\n') : 'Nothing due right now.');
-    } catch (e) { msg = 'Trigger created, but the first run failed:\n' + e; }
+    } catch (e) { msg = 'Trigger created, but the first run stopped:\n' + (e.message || e); }
   }
   say_('Follow-up automation', msg);
 }
@@ -390,36 +744,51 @@ function runNow() {                             // forces one pass right now
   try {
     const log = runLocked_();
     say_('Run now', log.length ? log.join('\n') : 'Ran fine. Nothing is due right now.');
-  } catch (e) { say_('Run now - ERROR', String(e)); }
+  } catch (e) { say_('Run now - STOPPED', String(e.message || e)); }
+}
+
+function detectNow() {                          // shows what the script thinks each column is, and labels the headers
+  try {
+    const sh = getSheet_();
+    const L = prepare_(sh);
+    [['EMAIL', L.cEmail], ['DATE', L.cDate], ['NEXT_FOLLOW', L.cNext]].forEach(pair => {
+      if (pair[1] > -1) sh.getRange(L.hRow + 1, pair[1] + 1).setNote('Nudge reads this column as: ' + pair[0]);
+    });
+    say_('Column detection', L.report);
+  } catch (e) { say_('Column detection - STOPPED', String(e.message || e)); }
 }
 
 function status() {
   try {
-    const sh = SpreadsheetApp.getActive().getSheetByName(SHEET_NAME) || SpreadsheetApp.getActive().getSheets()[0];
-    const { data, hRow, cNext, cEmail } = prepare_(sh);
+    const sh = getSheet_();
+    const L = prepare_(sh);
     const today = Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd');
     let dueToday = 0, upcoming = 0;
-    for (let i = hRow + 1; i < data.length; i++) {
-      if (!extractEmail_(data[i][cEmail])) continue;
-      const k = dateKey_(data[i][cNext], TIMEZONE);
+    for (let i = L.hRow + 1; i < L.data.length; i++) {
+      if (!extractEmail_(cell_(L.data[i], L.cEmail))) continue;
+      const k = dateKey_(cell_(L.data[i], L.cNext), TIMEZONE);
       if (k === today) dueToday++; else if (k && k > today) upcoming++;
     }
     say_('Status', [
       'Today: ' + today + ' (' + TIMEZONE + ')',
       'MODE: ' + MODE,
-      'Header row: ' + (hRow + 1),
+      '',
+      L.report,
+      '',
       'Gmail API enabled: ' + (typeof Gmail !== 'undefined' ? 'yes' : 'NO - add it under Services'),
       'Trigger installed: ' + (ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'tick') ? 'yes' : 'NO - run setup'),
       'Due today (not yet handled): ' + dueToday,
       'Upcoming: ' + upcoming,
+      'Follow-up lines in pool: ' + FOLLOWUPS.length,
       'Last error: ' + (PropertiesService.getScriptProperties().getProperty('lastError') || 'none')
     ].join('\n'));
-  } catch (e) { say_('Status - ERROR', String(e)); }
+  } catch (e) { say_('Status - STOPPED', String(e.message || e)); }
 }
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Follow-ups')
     .addItem('Run now', 'runNow')
+    .addItem('Detect columns', 'detectNow')
     .addItem('Status', 'status')
     .addItem('Start automation (one time)', 'setup')
     .addToUi();
