@@ -40,6 +40,7 @@ const SCAN_HOURS     = 3;                // how often to check upcoming leads fo
 const SAMPLE_ROWS    = 400;              // how many rows the detector studies
 const PERSONALIZE    = true;             // greet by first name when the Gmail "To" has a real person's name
 const SIGN_OFF       = '';               // optional, e.g. 'Thanks,\nAli'. Empty = no sign-off
+const MATCH_DOMAIN   = true;             // a reply from ANYONE at the lead's company domain (not gmail/yahoo/etc.) also counts as REPLIED
 
 // Only if detection ever refuses and you want to force it. Needs EMAIL and DATE both set. e.g. { DATE: 'A', EMAIL: 'C', NEXT_FOLLOW: 'F' }
 const COLUMNS = { DATE: '', EMAIL: '', NEXT_FOLLOW: '' };
@@ -214,6 +215,7 @@ function run_() {
       if (!email) continue;                                           // "Filled Form", links, etc.
       const rawNext = String(cell_(row, cNext)).trim();
       if (/^(DONE|REPLIED|BOUNCED)$/i.test(rawNext)) continue;
+      if (rawNext !== '' && !isPureDate_(cell_(row, cNext))) continue;  // any note you typed there ("replied", "call him", "interested") = hands off
 
       // 1) auto-fill the follow-up date for NEW rows only
       let next = dateKey_(cell_(row, cNext), TIMEZONE);
@@ -228,7 +230,7 @@ function run_() {
       // early reply check for upcoming leads (every few hours): mark REPLIED now instead of on the due date
       if (scanNow && next && next > today) {
         const t = findThread_(email, sentOn);
-        const st = t && threadStatus_(t);
+        const st = t && threadStatus_(t, email);
         if (st) {
           sh.getRange(rowNum, cNext + 1).setValue(st);
           log.push('Row ' + rowNum + ' (' + email + '): ' + st + ' (found early)');
@@ -255,7 +257,7 @@ function run_() {
       }
 
       // someone other than you in the thread = replied; a failure notice = bounced. Either way: no follow-up
-      const st = threadStatus_(thread);
+      const st = threadStatus_(GmailApp.getThreadById(thread.getId()) || thread, email);   // fresh read right before sending
       if (st) {
         sh.getRange(rowNum, cNext + 1).setValue(st);
         log.push('Row ' + rowNum + ' (' + email + '): ' + st + ' -> skipped');
@@ -263,11 +265,13 @@ function run_() {
       }
 
       // 3) send the follow-up as a reply in the thread
+      const seen = analyzeThread_(thread, email).rows.map(r => r.kind + ' <' + r.from + '>').join('; ');
       const res = followUp_(thread, email, buildMessage_(thread, email));
       if (res === 'sent') {
         state[email] = 'sent';
         props.setProperty('state', JSON.stringify(state));            // save immediately: no double sends
         sh.getRange(rowNum, cNext + 1).setValue('DONE');
+        sh.getRange(rowNum, cNext + 1).setNote('Sent ' + today + '. Thread before it: ' + seen);   // proof of what the script saw
         log.push('Row ' + rowNum + ' (' + email + '): follow-up SENT in the thread');
       } else {
         state[email] = 'drafted';
@@ -298,11 +302,22 @@ const NOT_FOLLOW   = /message|text|body|subject|template|draft/i;
 
 const cell_ = (row, c) => (c < 0 || row[c] === undefined || row[c] === null) ? '' : row[c];
 
+// True only if the cell is JUST a date (a real date cell, a serial number, or text like "12 Oct 2026").
+// Text with other words in it ("replied 12 Oct 2026", "called him 12/10/2026") is a note you typed, not a date.
+function isPureDate_(v) {
+  if (v instanceof Date || typeof v === 'number') return true;
+  const s = String(v == null ? '' : v).trim().toLowerCase().replace(/(\d)(st|nd|rd|th)\b/g, '$1');
+  if (!s) return false;
+  const letters = s.replace(/[a-z]+/g, w => monthIdx_(w) > -1 ? '' : w).replace(/[^a-z]/g, '');
+  return letters === '' && dateKey_(s, TIMEZONE) !== null;
+}
+
 function isDateCell_(v) {
   if (v instanceof Date) return !isNaN(v) && v.getFullYear() >= 2000;
   if (typeof v === 'number') return v >= 36526 && v <= 73050;          // sheet serial for years 2000-2099
   const s = String(v == null ? '' : v).trim();
   if (!s || s.length > 32) return false;                                // long text (Body, Subject) is never a date
+  if (!isPureDate_(s)) return false;                                    // "replied 29 Nov 2026" is a note, not a date
   const k = dateKey_(s, TIMEZONE);
   if (!k) return false;
   const y = +k.slice(0, 4);
@@ -610,19 +625,62 @@ function findThread_(email, sentOn) {
 }
 
 // 'BOUNCED' = delivery failure notice in the thread, 'REPLIED' = someone other than you wrote in it, else null
-function threadStatus_(thread) {
-  const me = myEmails_();
+const FAILURE_RE = /delivery status notification \(failure\)|undeliverable|delivery has failed|delivery failure|returned mail|failure notice|address not found/i;
+
+// Reads EVERY message in the thread and labels it you / reply / bounce / ignored.
+// FAIL-SAFE: a message counts as a REPLY unless it is provably yours, so a strange header can never hide a reply.
+function analyzeThread_(thread, email) {
   const msgs = thread.getMessages();
-  const failure = /delivery status notification \(failure\)|undeliverable|delivery has failed|delivery failure|returned mail|failure notice|address not found/i;
-  for (let j = 0; j < msgs.length; j++) {
-    const f = extractEmail_(msgs[j].getFrom());
-    if (f && /mailer-daemon|postmaster/.test(f) && failure.test(msgs[j].getSubject())) return 'BOUNCED';
+  const mine = {};
+  myEmails_().forEach(a => { if (a !== email) mine[a] = true; });      // your addresses (never the lead, even if you test with your own second address)
+  if (msgs.length) {                                                   // the first message went TO the lead, so its sender is you, whatever address it used
+    const f0 = extractEmail_(msgs[0].getFrom());
+    if (f0 && f0 !== email && String(msgs[0].getTo() || '').toLowerCase().indexOf(email) > -1) mine[f0] = true;
   }
-  for (let j = 0; j < msgs.length; j++) {
-    const f = extractEmail_(msgs[j].getFrom());
-    if (f && me.indexOf(f) === -1 && !/mailer-daemon|postmaster|no-?reply/.test(f)) return 'REPLIED';
-  }
+  const rows = msgs.map(m => {
+    const raw = String(m.getFrom() || '');
+    const f = extractEmail_(raw);
+    let kind = 'reply';
+    if (f && f !== email && mine[f]) kind = 'you';
+    else if (f && /mailer-daemon|postmaster/.test(f) && FAILURE_RE.test(m.getSubject())) kind = 'bounce';
+    else if (f && /mailer-daemon|postmaster|no-?reply|do-?not-?reply/.test(f)) kind = 'ignored';
+    return { from: raw || '(empty sender)', kind: kind, date: m.getDate() };
+  });
+  let status = null;
+  if (rows.some(r => r.kind === 'bounce')) status = 'BOUNCED';
+  else if (rows.some(r => r.kind === 'reply')) status = 'REPLIED';
+  return { status: status, rows: rows, me: Object.keys(mine) };
+}
+
+// 'BOUNCED' = delivery failure in the thread, 'REPLIED' = anyone other than you wrote (in the thread OR elsewhere in your mailbox), else null
+function threadStatus_(thread, email) {
+  const A = analyzeThread_(thread, email);
+  if (A.status) return A.status;
+  if (email && replyElsewhere_(email, thread, A.me)) return 'REPLIED';
   return null;
+}
+
+// Replies don't always land in your sent thread (new subject, new email, contact form, a colleague answering).
+// So also search the WHOLE mailbox (inbox, spam, trash included) for anything from this address - and from anyone
+// at the same company domain when MATCH_DOMAIN is on - that arrived after you emailed them.
+const FREE_MAIL = /^(gmail|googlemail|yahoo|ymail|outlook|hotmail|live|msn|icloud|me|aol|proton|protonmail|gmx|mail|zoho|yandex)\./i;
+function replyElsewhere_(email, thread, me) {
+  const sentAt = thread.getMessages()[0].getDate().getTime();
+  const day = Utilities.formatDate(new Date(sentAt - 86400000), 'GMT', 'yyyy/MM/dd');
+  const domain = email.split('@')[1] || '';
+  const useDomain = MATCH_DOMAIN && domain && !FREE_MAIL.test(domain);
+  const froms = ['from:' + email].concat(useDomain ? ['from:@' + domain] : []);
+  const found = GmailApp.search('in:anywhere (' + froms.join(' OR ') + ') after:' + day, 0, 15);
+  for (let i = 0; i < found.length; i++) {
+    const ms = found[i].getMessages();
+    for (let j = 0; j < ms.length; j++) {
+      const f = extractEmail_(ms[j].getFrom());
+      if (!f || me.indexOf(f) > -1 || /mailer-daemon|postmaster|no-?reply/.test(f)) continue;
+      const mine = f === email || (useDomain && f.split('@')[1] === domain);
+      if (mine && ms[j].getDate().getTime() > sentAt) return true;
+    }
+  }
+  return false;
 }
 
 // True reply INSIDE the original thread: To = the lead, In-Reply-To/References = your original message, same threadId.
@@ -758,6 +816,38 @@ function detectNow() {                          // shows what the script thinks 
   } catch (e) { say_('Column detection - STOPPED', String(e.message || e)); }
 }
 
+// Click any lead row, then Follow-ups > Test reply detection: shows every message Nudge sees in that lead's
+// thread, who it thinks wrote it, and whether it WOULD send a follow-up. Sends nothing.
+function testReplyDetection() {
+  try {
+    const sh = getSheet_();
+    const L = prepare_(sh);
+    const active = SpreadsheetApp.getActiveSheet();
+    if (active.getName() !== sh.getName()) throw new Error('Switch to the "' + sh.getName() + '" tab, click a lead row, and run this again.');
+    const row = active.getActiveCell().getRow();
+    if (row <= L.hRow + 1) throw new Error('Click a lead row (not the header) first, then run this again.');
+    const vals = sh.getRange(row, 1, 1, sh.getLastColumn()).getValues()[0];
+    const email = extractEmail_(cell_(vals, L.cEmail));
+    if (!email) throw new Error('No email address in row ' + row + '.');
+    const sentOn = L.cDate > -1 ? dateKey_(cell_(vals, L.cDate), TIMEZONE) : null;
+    const thread = findThread_(email, sentOn);
+    if (!thread) throw new Error('No email TO ' + email + ' found in your Gmail Sent folder.');
+    const A = analyzeThread_(thread, email);
+    const elsewhere = A.status ? false : replyElsewhere_(email, thread, A.me);
+    const verdict = A.status || (elsewhere ? 'REPLIED' : null);
+    say_('Reply test - row ' + row, [
+      'Lead: ' + email,
+      'Thread: "' + thread.getFirstMessageSubject() + '" (' + A.rows.length + ' messages)',
+      'Your addresses: ' + A.me.join(', '),
+      '',
+      A.rows.map((r, i) => (i + 1) + '. ' + r.kind.toUpperCase() + '  <-  ' + r.from + '  (' + Utilities.formatDate(r.date, TIMEZONE, 'd MMM HH:mm') + ')').join('\n'),
+      '',
+      'Reply elsewhere in mailbox: ' + (A.status ? 'not needed' : (elsewhere ? 'YES' : 'no')),
+      'VERDICT: ' + (verdict ? verdict + '  ->  NO follow-up would be sent' : 'no reply found  ->  a follow-up WOULD be sent')
+    ].join('\n'));
+  } catch (e) { say_('Reply test - STOPPED', String(e.message || e)); }
+}
+
 function status() {
   try {
     const sh = getSheet_();
@@ -789,6 +879,7 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('Follow-ups')
     .addItem('Run now', 'runNow')
     .addItem('Detect columns', 'detectNow')
+    .addItem('Test reply detection (click a row first)', 'testReplyDetection')
     .addItem('Status', 'status')
     .addItem('Start automation (one time)', 'setup')
     .addToUi();
